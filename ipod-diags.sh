@@ -1,0 +1,464 @@
+#!/bin/bash
+# ipod-diags.sh - read-only diagnostics for an iPod touch (5th generation)
+#
+# Uses cfgutil, the command-line tool inside Apple Configurator, plus
+# libimobiledevice if it's installed. Makes an easy-to-read report.html,
+# a plain report.txt, and a raw folder with everything the iPod returned.
+#
+# Nothing here erases, restores, updates or changes settings on the iPod.
+#
+# Usage:  bash ipod-diags.sh [-s seconds] [-o folder] [-a] [-i] [-n]
+#   -s  seconds of live system log to record (default 20, 0 = skip)
+#   -o  where to put the report folder (default: Desktop)
+#   -a  allow any iPhone/iPad/iPod, not only the 5th gen iPod touch
+#   -i  show full serial numbers and IDs in the report (default: hidden)
+#   -n  don't open the report when it's done
+
+set -u
+
+WANTED="iPod5,1"
+LOG_SECONDS=20
+OUT_ROOT="$HOME/Desktop"
+ANY_DEVICE=0
+SHOW_IDS=0
+OPEN_IT=1
+
+usage() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; }
+die()   { printf '\nStopped: %s\n' "$1" >&2; exit 1; }
+step()  { printf '%s\n' "-> $1"; }
+
+while getopts "s:o:ainh" opt; do
+  case "$opt" in
+    s) LOG_SECONDS=$OPTARG ;;
+    o) OUT_ROOT=$OPTARG ;;
+    a) ANY_DEVICE=1 ;;
+    i) SHOW_IDS=1 ;;
+    n) OPEN_IT=0 ;;
+    h) usage; exit 0 ;;
+    *) usage; exit 2 ;;
+  esac
+done
+case "$LOG_SECONDS" in ''|*[!0-9]*) die "-s needs a whole number of seconds." ;; esac
+
+[ "$(uname)" = "Darwin" ] || die "this needs a Mac, because Apple Configurator is Mac-only."
+
+# ---------- find the tools ----------
+CFGUTIL=""
+for c in "$(command -v cfgutil 2>/dev/null)" \
+         "/Applications/Apple Configurator.app/Contents/MacOS/cfgutil" \
+         "/Applications/Apple Configurator 2.app/Contents/MacOS/cfgutil"; do
+  if [ -n "$c" ] && [ -x "$c" ]; then CFGUTIL=$c; break; fi
+done
+[ -n "$CFGUTIL" ] || die "Apple Configurator isn't installed. Get it free from the Mac App Store, open it once, then run this again."
+for d in /opt/homebrew/bin /usr/local/bin "$HOME/.homebrew/bin"; do
+  [ -d "$d" ] && PATH="$PATH:$d"
+done
+
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/ipod-diags.XXXXXX") || die "couldn't make a temporary folder."
+CHILD=""
+cleanup() {
+  [ -n "$CHILD" ] && kill "$CHILD" 2>/dev/null
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+# limited SECONDS OUTFILE ERRFILE command...   (macOS has no timeout command)
+# Returns 124 if the command had to be stopped.
+limited() {
+  local limit=$1 out=$2 err=$3 end rc; shift 3
+  "$@" >"$out" 2>"$err" </dev/null &
+  CHILD=$!
+  end=$((SECONDS + limit))
+  while kill -0 "$CHILD" 2>/dev/null; do
+    if [ "$SECONDS" -ge "$end" ]; then
+      kill "$CHILD" 2>/dev/null; sleep 1; kill -9 "$CHILD" 2>/dev/null
+      wait "$CHILD" 2>/dev/null; CHILD=""
+      return 124
+    fi
+    sleep 0.2
+  done
+  wait "$CHILD" 2>/dev/null; rc=$?
+  CHILD=""
+  return $rc
+}
+
+# ---------- report builder (JavaScript is built into macOS) ----------
+cat >"$TMP/report.js" <<'JS'
+var MAC = typeof ObjC !== 'undefined';
+function readFile(path) {
+  if (!MAC) { try { return require('fs').readFileSync(path, 'utf8'); } catch (e) { return ''; } }
+  ObjC.import('Foundation');
+  var s = $.NSString.stringWithContentsOfFileEncodingError(path, 4, null);      // UTF-8
+  if (s.isNil()) s = $.NSString.stringWithContentsOfFileEncodingError(path, 5, null); // Latin-1
+  return s.isNil() ? '' : ObjC.unwrap(s);
+}
+// cfgutil can print more than one JSON object, one per line.
+function cfgOutput(text) {
+  var found = [];
+  try { found.push(JSON.parse(text)); } catch (e) {
+    text.split('\n').forEach(function (line) { try { found.push(JSON.parse(line)); } catch (e2) {} });
+  }
+  for (var i = 0; i < found.length; i++) if (found[i] && found[i].Output) return found[i].Output;
+  return {};
+}
+// Small XML property list reader.
+function plist(text) {
+  var start = text.search(/<plist|<dict/), toks = [], m, i = 0;
+  if (start < 0) return {};
+  var re = /<(\/?)(dict|array|key|string|integer|real|true|false|data|date)\s*(\/?)>([^<]*)/g;
+  text = text.slice(start);
+  while ((m = re.exec(text))) toks.push({ end: !!m[1], tag: m[2], empty: !!m[3], text: m[4] });
+  function plain(s) {
+    return s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+  }
+  function value() {
+    var t = toks[i++], out, k;
+    if (!t) return null;
+    if (t.tag === 'true' || t.tag === 'false') return t.tag === 'true';
+    if (t.tag === 'dict') {
+      out = {};
+      if (t.empty) return out;
+      while (toks[i] && !toks[i].end) { k = plain(toks[i].text); i += 2; out[k] = value(); }
+      i++; return out;
+    }
+    if (t.tag === 'array') {
+      out = [];
+      if (t.empty) return out;
+      while (toks[i] && !toks[i].end) out.push(value());
+      i++; return out;
+    }
+    if (!t.empty) i++;
+    if (t.tag === 'data') return null;
+    if (t.tag === 'integer' || t.tag === 'real') return Number(t.text);
+    return plain(t.text).trim();
+  }
+  return value() || {};
+}
+function find(o, key) {
+  if (!o || typeof o !== 'object') return undefined;
+  if (typeof o[key] === 'number' || typeof o[key] === 'boolean') return o[key];
+  for (var k in o) { var r = find(o[k], key); if (r !== undefined) return r; }
+  return undefined;
+}
+function firstOf(o, keys) {
+  for (var i = 0; i < keys.length; i++) { var v = find(o, keys[i]); if (v !== undefined) return v; }
+  return undefined;
+}
+function size(n) { return n >= 1e9 ? (n / 1e9).toFixed(2) + ' GB' : (n / 1e6).toFixed(1) + ' MB'; }
+function label(k) {
+  return k.replace(/_/g, ' ').replace(/([a-z\d])([A-Z])/g, '$1 $2').replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .replace(/^./, function (c) { return c.toUpperCase(); }).replace(/\bWi Fi\b/i, 'Wi-Fi');
+}
+var PRIVATE = /serial|udid|unique|ecid|address|imei|meid|iccid|imsi|phonenumber|dieid|guid|uuid/i;
+function tidy(k, v, showIds) {
+  if (v === true) return 'Yes';
+  if (v === false) return 'No';
+  if (!showIds && PRIVATE.test(k)) { v = String(v); return v.length > 8 ? '****' + v.slice(-4) : '****'; }
+  if (typeof v === 'number') {
+    if (/^battery(current|level).*/i.test(k) && v <= 100) return v + '%';
+    if (/usage$/i.test(k) || (v > 1e6 && /disk|space|capacity|available|reserved/i.test(k))) return size(v);
+    if (/since1970$/i.test(k)) return new Date(v * 1000).toString().replace(/ GMT.*/, '');
+  }
+  return String(v);
+}
+var GROUPS = [
+  ['Battery', /battery|charg|power|external/i],
+  ['Storage', /disk|storage|space|usage$|capacity|nand|data(available|reserved|capacity)/i],
+  ['Network', /address|wi-?fi|bluetooth|phonenumber|imei|ethernet|baseband|\bsim|carrier/i],
+  ['Software', /version|build|activation|boot|language|locale|time|firmware/i],
+  ['Security and management', /pair|supervis|profile|passcode|password|trust|cloud|mdm|host|lock|organi[sz]ation|prohibit/i],
+  ['Device', /name|serial|udid|ecid|unique|model|type|class|colou?r|hardware|chip|board|cpu|region|die/i],
+  ['Other', /./]
+];
+function topList(counts, n) {
+  return Object.keys(counts).sort(function (a, b) { return counts[b] - counts[a]; }).slice(0, n)
+    .map(function (k) { return [k, counts[k] + (counts[k] === 1 ? ' time' : ' times')]; });
+}
+
+function build(a) {
+  var dir = a.dir, raw = dir + '/raw/', checks = [], sections = [];
+  var cfg = cfgOutput(readFile(raw + 'configurator.json'))[a.ecid] || {};
+  var info = plist(readFile(raw + 'device.plist')), level = plist(readFile(raw + 'battery-level.plist'));
+  var disk = plist(readFile(raw + 'storage.plist')), nand = plist(readFile(raw + 'nand.plist'));
+  var reg = plist(readFile(raw + 'battery-ioreg.plist')), gas = plist(readFile(raw + 'battery-gasgauge.plist'));
+  function check(state, name, text) { checks.push({ state: state, name: name, text: text }); }
+
+  // Everything that is a simple value, once each, sorted into groups.
+  var seen = {}, groups = {}, all = {}, apps = [];
+  [cfg, info, level, disk].forEach(function (src) {
+    Object.keys(src).sort().forEach(function (k) {
+      var v = src[k], id = k.toLowerCase();
+      if (/^installedapps$/i.test(k) && Array.isArray(v)) { apps = v; return; }
+      if (Array.isArray(v) && v.every(function (x) { return typeof x !== 'object'; })) v = v.length ? v.join(', ') : 'None';
+      if (v === null || v === undefined || v === '' || typeof v === 'object' || seen[id]) return;
+      if (typeof v === 'string' && v.length > 160) return;
+      seen[id] = 1; all[id] = v;
+      for (var i = 0; i < GROUPS.length; i++) if (GROUPS[i][1].test(k)) {
+        (groups[GROUPS[i][0]] = groups[GROUPS[i][0]] || []).push([label(k), tidy(k, v, a.showIds)]); break;
+      }
+    });
+  });
+
+  // Battery
+  var bRows = [], bBar = null, src = [reg, gas], full, design;
+  for (var i = 0; i < 2 && !full; i++) {
+    var f = firstOf(src[i], ['AppleRawMaxCapacity', 'FullChargeCapacity', 'MaxCapacity']), g = find(src[i], 'DesignCapacity');
+    if (f > 100 && g > 100) { full = f; design = g; }
+  }
+  var cycles = firstOf([reg, gas], ['CycleCount']), temp = find(reg, 'Temperature'), volt = find(reg, 'Voltage');
+  var amps = firstOf(reg, ['InstantAmperage', 'Amperage']);
+  if (full) {
+    var pct = Math.round(full * 100 / design);
+    bRows.push(['Capacity left', full + ' mAh of ' + design + ' mAh when new (' + pct + '%)']);
+    bBar = { pct: Math.min(pct, 100), text: pct + '% of original battery capacity' };
+    check(pct >= 80 ? 'GOOD' : pct >= 60 ? 'CHECK' : 'PROBLEM', 'Battery health',
+      pct + '% of its original capacity' + (pct >= 80 ? '.' : pct >= 60 ? '. Worn, so it runs out sooner.' : '. Very worn. A new battery would help.'));
+  } else check('NO DATA', 'Battery health', a.tools ? "The iPod didn't share battery wear numbers." : 'Needs libimobiledevice (brew install libimobiledevice).');
+  if (cycles !== undefined) bRows.push(['Charge cycles', String(cycles)]);
+  if (temp > 1000) {
+    temp = temp / 100;
+    bRows.push(['Temperature', temp.toFixed(1) + ' C (' + (temp * 9 / 5 + 32).toFixed(0) + ' F)']);
+    if (temp >= 45) check('PROBLEM', 'Battery temperature', temp.toFixed(1) + ' C. Unplug it and let it cool down.');
+  }
+  if (volt > 1000) bRows.push(['Voltage', (volt / 1000).toFixed(2) + ' V']);
+  if (amps !== undefined && Math.abs(amps) < 10000) bRows.push(['Current', amps + ' mA' + (amps < 0 ? ' (draining)' : amps > 0 ? ' (charging)' : '')]);
+  sections.push({ title: 'Battery', rows: bRows.concat(groups.Battery || []), bar: bBar });
+
+  // Storage
+  var total = all.totaldiskcapacity, free, sBar = null;
+  ['amountdataavailable', 'totaldataavailable', 'totalspaceavailable'].forEach(function (k) { if (free === undefined) free = all[k]; });
+  if (free === undefined) Object.keys(all).forEach(function (k) { if (free === undefined && typeof all[k] === 'number' && /(space|disk).*(avail|free)|free.*(space|disk)/.test(k)) free = all[k]; });
+  if (total > 0 && free >= 0) {
+    var used = Math.round((total - free) * 100 / total);
+    sBar = { pct: used, text: used + '% used, ' + size(free) + ' free of ' + size(total) };
+    check(free < 5e8 ? 'PROBLEM' : free < total * 0.1 ? 'CHECK' : 'GOOD', 'Storage', size(free) + ' free of ' + size(total) + (free < total * 0.1 ? '. Nearly full, which can slow it down.' : '.'));
+  } else check('NO DATA', 'Storage', "The iPod didn't report free space.");
+  var flash = [];
+  (function walk(o) {
+    Object.keys(o || {}).forEach(function (k) {
+      if (o[k] && typeof o[k] === 'object') walk(o[k]);
+      else if (o[k] !== null && k !== 'Status') flash.push(['Flash: ' + label(k), tidy(k, o[k], a.showIds)]);
+    });
+  })(nand);
+  sections.push({ title: 'Storage', rows: (groups.Storage || []).concat(flash.slice(0, 20)), bar: sBar });
+
+  // Software
+  var ios = String(all.firmwareversion || all.productversion || '');
+  if (ios && a.type === 'iPod5,1') {
+    check(/^9\.3\.5/.test(ios) ? 'GOOD' : 'CHECK', 'iOS version', ios + (/^9\.3\.5/.test(ios) ? ', the newest this model can run.' : '. This model can run up to 9.3.5.'));
+  } else if (ios) check('GOOD', 'iOS version', ios);
+  var act = all.activationstate;
+  if (act) check(/^(activated|factoryactivated)$/i.test(act) ? 'GOOD' : 'CHECK', 'Activation', String(act));
+
+  // Crash logs
+  var files = readFile(a.list).split('\n').filter(Boolean), kinds = {}, panics = [], resets = [], lowmem = 0, days = [];
+  files.forEach(function (path) {
+    var name = path.split('/').pop(), d = name.match(/(\d{4}-\d{2}-\d{2})-(\d{2})(\d{2})/), when = d ? d[1] + ' ' + d[2] + ':' + d[3] : 'unknown date';
+    if (d) days.push(when);
+    if (/panic/i.test(name)) panics.push([when, path]);
+    else if (/^resetcounter/i.test(name)) resets.push(when);
+    else if (/^(lowmemory|jetsamevent)/i.test(name)) lowmem++;
+    else if (d) { var app = name.slice(0, d.index).replace(/[_.-]+$/, '') || name; kinds[app] = (kinds[app] || 0) + 1; }
+  });
+  if (a.crash === 'skipped') {
+    check('NO DATA', 'Crashes', 'Needs libimobiledevice (brew install libimobiledevice).');
+  } else {
+    var partial = a.crash === 'partial' ? ' Copying had trouble, so some may be missing.' : '';
+    days.sort(); panics.sort().reverse(); resets.sort().reverse();
+    check(partial && !files.length ? 'NO DATA' : panics.length > 2 ? 'PROBLEM' : panics.length ? 'CHECK' : 'GOOD', 'Kernel panics', panics.length + ' found.' + (panics.length ? ' Latest: ' + panics[0][0] + '.' : '') + (panics.length > 2 ? ' This many can point to hardware.' : '') + partial);
+    check(partial && !files.length ? 'NO DATA' : resets.length > 2 ? 'PROBLEM' : resets.length ? 'CHECK' : 'GOOD', 'Unexpected restarts', resets.length + ' found.' + (resets.length ? ' Latest: ' + resets[0] + '.' : '') + (resets.length > 2 ? ' This many can point to the battery or power.' : ''));
+    var cRows = [['Crash files copied', String(files.length)], ['Kernel panics', String(panics.length)], ['Unexpected restarts', String(resets.length)], ['Ran out of memory', lowmem + ' (common on old devices)']];
+    if (days.length) cRows.push(['Oldest and newest', days[0] + ' to ' + days[days.length - 1]]);
+    sections.push({ title: 'Crashes', rows: cRows });
+    if (Object.keys(kinds).length) sections.push({ title: 'What crashes most', rows: topList(kinds, 15) });
+    if (panics.length) sections.push({ title: 'Latest kernel panics', rows: panics.slice(0, 5).map(function (p) {
+      var t = readFile(p[1]), m = t.match(/panic\s*\(cpu[^\n]{0,260}/) || t.match(/"panicString"\s*:\s*"([^"]{0,260})/);
+      return [p[0], m ? (m[1] || m[0]).replace(/\\n/g, ' ') : 'No reason recorded'];
+    }) });
+  }
+
+  // Live log
+  var log = readFile(raw + 'syslog.txt').split('\n').filter(Boolean), levels = {}, procs = {}, msgs = {};
+  log.forEach(function (line) {
+    var m = line.match(/^\w{3}\s+\d+ [\d:]+ .*?([\w.\-]+)(?:\([^)]*\))?\[\d+\][^<]*<(\w+)>:? ?(.*)/);
+    if (!m) return;
+    levels[m[2]] = (levels[m[2]] || 0) + 1;
+    if (!/^(error|critical|alert|emergency)$/i.test(m[2])) return;
+    procs[m[1]] = (procs[m[1]] || 0) + 1;
+    var msg = m[1] + ': ' + m[3].replace(/0x[0-9a-f]+/gi, '#').replace(/\d{3,}/g, '#').slice(0, 180);
+    msgs[msg] = (msgs[msg] || 0) + 1;
+  });
+  if (a.seconds > 0) {
+    var lRows = [['Recorded', a.seconds + ' seconds, ' + log.length + ' lines']];
+    Object.keys(levels).sort().forEach(function (k) { lRows.push([k + ' lines', String(levels[k])]); });
+    sections.push({ title: 'Live log', rows: lRows });
+    if (Object.keys(procs).length) sections.push({ title: 'Parts of iOS logging errors', rows: topList(procs, 10) });
+    if (Object.keys(msgs).length) sections.push({ title: 'Most common errors (some are normal)', rows: topList(msgs, 10) });
+  }
+
+  ['Device', 'Software', 'Network', 'Security and management', 'Other'].forEach(function (g) {
+    if (groups[g]) sections.push({ title: g, rows: groups[g] });
+  });
+  if (apps.length) sections.push({ title: 'Installed apps (' + apps.length + ')', rows: apps.map(function (x) {
+    if (typeof x !== 'object' || !x) return [String(x), ''];
+    return [String(x.displayName || x.itunesName || x.name || x.bundleIdentifier || 'Unknown'), String(x.displayVersion || x.bundleVersion || x.version || '')];
+  }).sort(function (p, q) { return p[0].toLowerCase() < q[0].toLowerCase() ? -1 : 1; }) });
+  if (!Object.keys(cfg).length) check('CHECK', 'Apple Configurator', 'It returned nothing. Unlock the iPod, tap Trust, and run this again.');
+  var order = { PROBLEM: 0, CHECK: 1, GOOD: 2, 'NO DATA': 3 };
+  checks.sort(function (p, q) { return order[p.state] - order[q.state]; });
+  return { checks: checks, sections: sections.filter(function (s) { return s.rows.length; }) };
+}
+var HAND = ['Touch: drag an app icon over the whole screen. It should never drop.',
+  'Screen: open a white photo and a black photo. Look for lines or spots.',
+  'Buttons: Home, Sleep/Wake, Volume up and down.',
+  'Sound: speaker, headphone jack, and a Voice Memo for the microphone.',
+  'Cameras: front, and rear if it has one.',
+  'Wi-Fi and Bluetooth: join a network, pair something.',
+  'Motion: turn it sideways with rotation lock off.'];
+function summary(r) {
+  var bad = r.checks.filter(function (c) { return c.state === 'PROBLEM'; }).length, look = r.checks.filter(function (c) { return c.state === 'CHECK'; }).length;
+  if (bad) return bad + (bad === 1 ? ' problem' : ' problems') + ' found' + (look ? ', and ' + look + ' more to check' : '') + '.';
+  return look ? look + (look === 1 ? ' thing' : ' things') + ' to check.' : 'No problems found' + (r.checks.some(function (c) { return c.state === 'NO DATA'; }) ? ' in what could be checked.' : '.');
+}
+function pad(s, n) { while (s.length < n) s += ' '; return s; }
+function text(a, r) {
+  var o = ['IPOD DIAGNOSTICS', a.name + ' (' + a.type + ')', a.date, '', summary(r), ''];
+  r.checks.forEach(function (c) { o.push('  ' + pad('[' + c.state + ']', 11) + pad(c.name, 22) + c.text); });
+  r.sections.forEach(function (s) {
+    o.push('', s.title.toUpperCase(), new Array(s.title.length + 1).join('-'));
+    if (s.bar) o.push('  [' + pad(new Array(Math.round(s.bar.pct / 5) + 1).join('#'), 20) + '] ' + s.bar.text);
+    s.rows.forEach(function (x) { o.push('  ' + pad(x[0], 34) + ' ' + x[1]); });
+  });
+  o.push('', 'CHECK BY HAND (USB can\'t test these)', '-------------------------------------');
+  HAND.forEach(function (h) { o.push('  [ ] ' + h); });
+  return o.join('\n');
+}
+function html(a, r) {
+  function e(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  var css = ':root{color-scheme:light dark;--bg:#f5f5f7;--card:#fff;--ink:#1d1d1f;--dim:#62626a;--line:#e2e2e7;--good:#1a7f37;--check:#8a5a00;--bad:#c3271b;--bar:#0a66c2}' +
+    '@media(prefers-color-scheme:dark){:root{--bg:#161618;--card:#222225;--ink:#f2f2f4;--dim:#a5a5ad;--line:#38383d;--good:#5dd37c;--check:#f0b94a;--bad:#ff8378;--bar:#5aa9f5}}' +
+    '*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 -apple-system,system-ui,sans-serif}main{max-width:820px;margin:0 auto;padding:40px 20px 64px}' +
+    'h1{font-size:30px;line-height:1.2;margin:0}h2{font-size:18px;margin:0}p{margin:4px 0 0;color:var(--dim)}.sum{font-size:20px;color:var(--ink);margin:20px 0 12px;font-weight:600}' +
+    'section,details{background:var(--card);border:1px solid var(--line);border-radius:12px;margin:12px 0;padding:16px 20px}summary{cursor:pointer;font-size:18px;font-weight:600}' +
+    'table{width:100%;border-collapse:collapse;margin-top:8px}td{padding:8px 0;border-top:1px solid var(--line);vertical-align:top;overflow-wrap:anywhere}tr:first-child td{border-top:0}td:first-child{width:42%;padding-right:16px;color:var(--dim)}' +
+    '.checks td:first-child{width:96px;font-weight:700;font-size:13px;line-height:24px}.checks td:nth-child(2){width:180px;font-weight:600;padding-right:16px}.GOOD{color:var(--good)!important}.CHECK{color:var(--check)!important}.PROBLEM{color:var(--bad)!important}' +
+    '.bar{height:10px;border-radius:5px;background:var(--line);margin:14px 0 6px;overflow:hidden}.bar i{display:block;height:100%;background:var(--bar)}label{display:block;padding:6px 0}' +
+    '@media(max-width:560px){.checks td{display:block;width:auto!important;padding:2px 0;border:0}.checks tr{display:block;padding:8px 0;border-top:1px solid var(--line)}}@media print{body{background:#fff}section,details{break-inside:avoid}}';
+  function table(rows) { return '<table>' + rows.map(function (x) { return '<tr><td>' + e(x[0]) + '</td><td>' + e(x[1]) + '</td></tr>'; }).join('') + '</table>'; }
+  return '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>iPod diagnostics</title><style>' + css + '</style></head><body><main>' +
+    '<h1>' + e(a.name) + '</h1><p>' + e(a.type) + ', checked ' + e(a.date) + '</p><p class="sum">' + e(summary(r)) + '</p><section class="checks"><table>' +
+    r.checks.map(function (c) { return '<tr><td class="' + c.state.replace(' ', '') + '">' + c.state + '</td><td>' + e(c.name) + '</td><td>' + e(c.text) + '</td></tr>'; }).join('') + '</table></section>' +
+    r.sections.map(function (s) {
+      var openIt = /^(Battery|Storage|Crashes|What crashes most|Latest kernel panics)$/.test(s.title) ? ' open' : '';
+      return '<details' + openIt + '><summary>' + e(s.title) + '</summary>' + (s.bar ? '<div class="bar"><i style="width:' + s.bar.pct + '%"></i></div><p>' + e(s.bar.text) + '</p>' : '') + table(s.rows) + '</details>';
+    }).join('') +
+    '<section><h2>Check by hand</h2><p>USB can\'t test these.</p>' + HAND.map(function (h) { return '<label><input type="checkbox"> ' + e(h) + '</label>'; }).join('') + '</section>' +
+    '<p>' + (a.showIds ? 'This report shows full serial numbers and IDs. Be careful where you share it.' : 'Serial numbers and IDs are hidden here. The raw folder has the full ones, so share this report, not that folder.') + '</p></main></body></html>';
+}
+function run(v) {
+  if (v[0] === 'list') {
+    var out = cfgOutput(readFile(v[1]));
+    return Object.keys(out).filter(function (k) { return /^0x/i.test(k); }).map(function (id) {
+      var d = out[id] || {};
+      return [id, d.deviceType || '?', d.UDID || '-', d.name || '(no name)'].map(function (s) { return String(s).replace(/[\t\n]/g, ' '); }).join('\t');
+    }).join('\n');
+  }
+  var a = { dir: v[1], list: v[2], ecid: v[3], name: v[4], type: v[5], date: v[6], showIds: v[7] === '1', seconds: Number(v[8]), tools: v[9] === '1', crash: v[10] };
+  var r = build(a);
+  return (v[0] === 'html' ? html(a, r) : text(a, r)).replace(/[\w.+-]+(@|%40|%2540|\\+u0040|&#64;)[\w-]+(\.[\w-]+)+/gi, '[email hidden]');
+}
+if (!MAC) console.log(run(process.argv.slice(2)));
+JS
+js() { osascript -l JavaScript "$TMP/report.js" "$@"; }
+
+# ---------- find the iPod ----------
+step "Looking for the iPod (unlock it, and tap Trust if it asks)"
+LINES=""
+for try in 1 2 3; do
+  limited 30 "$TMP/list.json" "$TMP/list.err" "$CFGUTIL" --format JSON list
+  LINES=$(js list "$TMP/list.json")
+  [ -n "$LINES" ] && break
+  [ "$try" -lt 3 ] && sleep 3
+done
+if [ -z "$LINES" ]; then
+  grep -v '^objc\[' "$TMP/list.err" | head -5 >&2
+  die "no device found. Try another cable or port, unlock the iPod, and approve the accessory prompt on the Mac."
+fi
+
+if [ "$ANY_DEVICE" -eq 1 ]; then MATCH=$LINES
+else MATCH=$(printf '%s\n' "$LINES" | awk -F'\t' -v t="$WANTED" '$2 == t'); fi
+
+if [ -z "$MATCH" ]; then
+  printf 'Connected right now:\n' >&2
+  printf '%s\n' "$LINES" | awk -F'\t' '{print "  " $4 " (" $2 ")"}' >&2
+  die "none of these is a 5th gen iPod touch ($WANTED). Use -a to run on another model."
+fi
+[ "$(printf '%s\n' "$MATCH" | wc -l)" -eq 1 ] || die "more than one matching device is plugged in. Leave only one connected."
+
+ECID=$(printf '%s' "$MATCH" | cut -f1)
+TYPE=$(printf '%s' "$MATCH" | cut -f2)
+UDID=$(printf '%s' "$MATCH" | cut -f3)
+NAME=$(printf '%s' "$MATCH" | cut -f4)
+step "Found $NAME ($TYPE)"
+
+OUT="$OUT_ROOT/iPod-diags-$(date +%Y-%m-%d-%H%M%S)"
+RAW="$OUT/raw"
+mkdir -p "$RAW" || die "couldn't create $OUT"
+
+# pull SECONDS FILE command...  saves the output, and any error, in the raw folder
+pull() {
+  local secs=$1 file=$2; shift 2
+  limited "$secs" "$RAW/$file" "$TMP/err" "$@" || printf '%s: %s\n' "$file" "$(grep -v '^objc\[' "$TMP/err" | head -2 | tr '\n' ' ')" >>"$RAW/errors.txt"
+  [ -s "$RAW/$file" ] || rm -f "$RAW/$file"
+}
+
+# ---------- collect ----------
+step "Reading device info from Apple Configurator"
+pull 90 configurator.json "$CFGUTIL" --format JSON -e "$ECID" get all
+
+TOOLS=0
+CRASH=skipped
+: >"$TMP/crash-list"
+if [ "$UDID" != "-" ] && command -v ideviceinfo >/dev/null 2>&1; then
+  TOOLS=1
+  step "Reading hardware, storage and battery details"
+  pull 20 device.plist           ideviceinfo -u "$UDID" -x
+  pull 20 battery-level.plist    ideviceinfo -u "$UDID" -x -q com.apple.mobile.battery
+  pull 20 storage.plist          ideviceinfo -u "$UDID" -x -q com.apple.disk_usage
+  pull 20 battery-ioreg.plist    idevicediagnostics -u "$UDID" ioregentry AppleARMPMUCharger
+  pull 20 battery-gasgauge.plist idevicediagnostics -u "$UDID" diagnostics GasGauge
+  pull 20 nand.plist             idevicediagnostics -u "$UDID" diagnostics NAND
+
+  step "Copying crash logs (the originals stay on the iPod)"
+  mkdir -p "$OUT/crash-logs"
+  CRASH=ok
+  limited 180 "$TMP/crash.log" "$TMP/crash.err" idevicecrashreport -u "$UDID" -k "$OUT/crash-logs" || CRASH=partial
+  find "$OUT/crash-logs" -type f >"$TMP/crash-list"
+fi
+
+if [ "$LOG_SECONDS" -gt 0 ]; then
+  step "Recording the live log for $LOG_SECONDS seconds (use the iPod now to trigger any problem)"
+  limited "$LOG_SECONDS" "$RAW/syslog.txt" "$TMP/syslog.err" "$CFGUTIL" -e "$ECID" syslog
+fi
+
+# ---------- hide email addresses in every saved file ----------
+find "$OUT" -type f | while IFS= read -r f; do
+  # The second part catches encoded forms, such as name%40example.com
+  if LC_ALL=C grep -qiE '@|%40|u0040|&#64;' "$f"; then
+    LC_ALL=C sed -E 's/[A-Za-z0-9._+-]+(@|%40|%2540|\\+u0040|&#64;)[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+/[email hidden]/g' "$f" >"$TMP/clean" && cat "$TMP/clean" >"$f"
+  fi
+done
+
+# ---------- write the report ----------
+step "Writing the report"
+make_report() { js "$1" "$OUT" "$TMP/crash-list" "$ECID" "$NAME" "$TYPE" "$(date '+%B %e, %Y at %H:%M')" "$SHOW_IDS" "$LOG_SECONDS" "$TOOLS" "$CRASH"; }
+make_report text >"$OUT/report.txt"
+make_report html >"$OUT/report.html"
+[ -s "$OUT/report.html" ] || die "couldn't build the report. The raw data is in $RAW"
+
+printf '\n'
+sed -n '1,/^BATTERY$/p' "$OUT/report.txt" | sed '$d'
+[ "$TOOLS" -eq 1 ] || printf 'For battery health and crashes, run: brew install libimobiledevice\n'
+[ "$OPEN_IT" -eq 1 ] && open "$OUT/report.html"
+printf '\nSaved in: %s\n' "$OUT"
