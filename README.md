@@ -32,10 +32,10 @@ bash ~/ipod-diags/ipod-diags.sh
 A folder on your Desktop with:
 
 - `report.html`: battery, storage, crashes, errors and device info
-- `syscfg.txt`: serial numbers, model, region and other factory values
+- `syscfg.txt`: serial numbers, model, region and other factory values, in full
 - `raw` and `crash-logs`: everything the iPod returned
 
-SysCfg is read through iOS, not Apple's diags, so most calibration data is missing.
+If the iPod shares its whole SysCfg, you get every key, including calibration. If not, you get the values iOS reports one by one.
 
 ## Privacy
 
