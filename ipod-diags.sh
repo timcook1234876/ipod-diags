@@ -1,18 +1,19 @@
 #!/bin/bash
 # ipod-diags.sh - read-only diagnostics for an iPod touch (5th generation)
 #
-# Uses cfgutil, the command-line tool inside Apple Configurator, plus
-# libimobiledevice if it's installed. Makes an easy-to-read report.html,
-# a plain report.txt, and a raw folder with everything the iPod returned.
+# Uses cfgutil (from Apple Configurator), libimobiledevice, or both. Works on
+# macOS Catalina and later. Makes an easy-to-read report.html, a plain
+# report.txt, a syscfg.txt, and a raw folder with everything returned.
 #
 # Nothing here erases, restores, updates or changes settings on the iPod.
 #
-# Usage:  bash ipod-diags.sh [-s seconds] [-o folder] [-a] [-i] [-n]
+# Usage:  bash ipod-diags.sh [-s seconds] [-o folder] [-a] [-i] [-n] [-c]
 #   -s  seconds of live system log to record (default 20, 0 = skip)
 #   -o  where to put the report folder (default: Desktop)
 #   -a  allow any iPhone/iPad/iPod, not only the 5th gen iPod touch
 #   -i  show full serial numbers and IDs in the report (default: hidden)
 #   -n  don't open the report when it's done
+#   -c  syscfg only: print the factory values and skip everything else
 
 set -u
 
@@ -22,25 +23,27 @@ OUT_ROOT="$HOME/Desktop"
 ANY_DEVICE=0
 SHOW_IDS=0
 OPEN_IT=1
+SYSCFG_ONLY=0
 
-usage() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; }
 die()   { printf '\nStopped: %s\n' "$1" >&2; exit 1; }
 step()  { printf '%s\n' "-> $1"; }
 
-while getopts "s:o:ainh" opt; do
+while getopts "s:o:ainch" opt; do
   case "$opt" in
     s) LOG_SECONDS=$OPTARG ;;
     o) OUT_ROOT=$OPTARG ;;
     a) ANY_DEVICE=1 ;;
     i) SHOW_IDS=1 ;;
     n) OPEN_IT=0 ;;
+    c) SYSCFG_ONLY=1 ;;
     h) usage; exit 0 ;;
     *) usage; exit 2 ;;
   esac
 done
 case "$LOG_SECONDS" in ''|*[!0-9]*) die "-s needs a whole number of seconds." ;; esac
 
-[ "$(uname)" = "Darwin" ] || die "this needs a Mac, because Apple Configurator is Mac-only."
+[ "$(uname)" = "Darwin" ] || die "this needs a Mac."
 
 # ---------- find the tools ----------
 CFGUTIL=""
@@ -49,10 +52,12 @@ for c in "$(command -v cfgutil 2>/dev/null)" \
          "/Applications/Apple Configurator 2.app/Contents/MacOS/cfgutil"; do
   if [ -n "$c" ] && [ -x "$c" ]; then CFGUTIL=$c; break; fi
 done
-[ -n "$CFGUTIL" ] || die "Apple Configurator isn't installed. Get it free from the Mac App Store, open it once, then run this again."
-for d in /opt/homebrew/bin /usr/local/bin "$HOME/.homebrew/bin"; do
+for d in /opt/local/bin /opt/homebrew/bin /usr/local/bin "$HOME/.homebrew/bin"; do
   [ -d "$d" ] && PATH="$PATH:$d"
 done
+TOOLS=0
+command -v ideviceinfo >/dev/null 2>&1 && TOOLS=1
+[ -n "$CFGUTIL" ] || [ "$TOOLS" -eq 1 ] || die "no iPod tools found. Run the one-line setup command from the README first."
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/ipod-diags.XXXXXX") || die "couldn't make a temporary folder."
 CHILD=""
@@ -129,7 +134,7 @@ function plist(text) {
       i++; return out;
     }
     if (!t.empty) i++;
-    if (t.tag === 'data') return null;
+    if (t.tag === 'data') return { b64: t.text.replace(/\s+/g, '') };
     if (t.tag === 'integer' || t.tag === 'real') return Number(t.text);
     return plain(t.text).trim();
   }
@@ -161,6 +166,100 @@ function tidy(k, v, showIds) {
     if (/since1970$/i.test(k)) return new Date(v * 1000).toString().replace(/ GMT.*/, '');
   }
   return String(v);
+}
+// ---- SysCfg: the factory values that Apple's diags prints, as far as iOS shares them ----
+function bytes(b64) {
+  var abc = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/', out = [], buf = 0, n = 0;
+  for (var i = 0; i < b64.length; i++) {
+    var x = abc.indexOf(b64.charAt(i));
+    if (x < 0) continue;
+    buf = ((buf << 6) | x) & 0xfffff; n += 6;
+    if (n >= 8) { n -= 8; out.push((buf >> n) & 255); }
+  }
+  return out;
+}
+// Text stays text. Binary becomes hex. All-zero data counts as empty.
+function readable(v) {
+  if (v === null || v === undefined || typeof v === 'boolean') return '';
+  if (typeof v !== 'object') return String(v).trim();
+  if (!('b64' in v)) return '';
+  var b = bytes(v.b64), end = b.length;
+  while (end && !b[end - 1]) end--;
+  if (!end) return '';
+  var head = b.slice(0, end);
+  if (end > 2 && head.every(function (c) { return c > 31 && c < 127; })) return String.fromCharCode.apply(null, head.slice(0, 200));
+  return b.slice(0, 32).map(function (c) { return (c < 16 ? '0' : '') + c.toString(16); }).join(' ') + (b.length > 32 ? ' ... (' + b.length + ' bytes)' : '');
+}
+function index(o, map) {
+  for (var k in o) {
+    var v = o[k], id = k.toLowerCase();
+    if (v && typeof v === 'object' && !('b64' in v)) index(v, map);
+    else if (!(id in map)) { var t = readable(v); if (t) map[id] = t; }
+  }
+  return map;
+}
+// Key, meaning, then where to look: i device info, g MobileGestalt, b battery, t device tree, s hardware registry.
+var SYSCFG = [
+  ['SrNm', 'Serial number', 'i:SerialNumber|g:SerialNumber|t:serial-number'],
+  ['MLB#', 'Logic board serial', 'i:MLBSerialNumber|g:MLBSerialNumber|t:mlb-serial-number'],
+  ['Mod#', 'Model number', 'i:ModelNumber|g:ModelNumber|t:model-number'],
+  ['Regn', 'Region', 'i:RegionInfo|g:RegionInfo|t:region-info'],
+  ['RMd#', 'Regulatory model', 'i:RegulatoryModelNumber|g:RegulatoryModelNumber|t:regulatory-model-number'],
+  ['CFG#', 'Configuration number', 'g:ConfigNumber|t:config-number'],
+  ['WMac', 'Wi-Fi address', 'i:WiFiAddress|g:WifiAddress'],
+  ['BMac', 'Bluetooth address', 'i:BluetoothAddress|g:BluetoothAddress'],
+  ['EMac', 'Ethernet address', 'i:EthernetAddress|g:EthernetMacAddress'],
+  ['Batt', 'Battery serial', 'b:BatterySerialNumber|b:Serial|g:BatterySerialNumber'],
+  ['LCM#', 'Display serial', 'g:RawPanelSerialNumber|t:raw-panel-serial-number'],
+  ['MtSN', 'Touch panel serial', 's:Multitouch Serial Number|s:MultitouchSerialNumber'],
+  ['FCMS', 'Front camera serial', 's:FrontCameraModuleSerialNumString|s:FrontCameraSerialNumber'],
+  ['BCMS', 'Back camera serial', 's:BackCameraModuleSerialNumString|s:BackCameraSerialNumber'],
+  ['DClr', 'Device color', 'i:DeviceColor|g:DeviceColor'],
+  ['CLHS', 'Housing color', 'i:DeviceEnclosureColor|g:DeviceEnclosureColor'],
+  ['CLCG', 'Cover glass color', 'g:DeviceCoverGlassColor|t:cover-glass-color'],
+  ['SwBh', 'Software behaviour bits', 'g:SoftwareBehavior|t:software-behavior'],
+  ['MtCl', 'Touch calibration', 't:multi-touch-calibration|s:multi-touch-calibration'],
+  ['WCAL', 'Wi-Fi calibration', 't:wifi-calibration-msf|t:wifi-calibration'],
+  ['BTTx', 'Bluetooth send calibration', 't:bluetooth-tx-calibration'],
+  ['BTRx', 'Bluetooth receive calibration', 't:bluetooth-rx-calibration']
+];
+var DIAGS_ONLY = ['ASCl', 'ARot', 'GSCl', 'GRot', 'GLCl', 'SpCl'];
+function syscfg(dir, ecid) {
+  var raw = dir + '/raw/', map = {}, rows = [], missing = [], extra = [], used = {};
+  var gestalt = plist(readFile(raw + 'gestalt.plist'));
+  map.i = index(cfgOutput(readFile(raw + 'configurator.json'))[ecid] || {}, index(plist(readFile(raw + 'device.plist')), {}));
+  map.g = index(gestalt, {});
+  map.b = index(plist(readFile(raw + 'battery-ioreg.plist')), {});
+  map.t = index(plist(readFile(raw + 'device-tree.plist')), {});
+  map.s = index(plist(readFile(raw + 'io-registry.plist')), {});
+  // If iOS hands over the real thing, use it first.
+  var real = (gestalt.MobileGestalt || gestalt).SysCfgDict || {};
+  SYSCFG.forEach(function (k) {
+    var value = readable(real[k[0]]), from = 'SysCfg';
+    k[2].split('|').forEach(function (p) {
+      var id = p.slice(2).toLowerCase();
+      if (!value && map[p.charAt(0)][id]) { value = map[p.charAt(0)][id]; from = p.slice(2); }
+      if (p.charAt(0) === 't') used[id] = 1;
+    });
+    if (value) rows.push([k[0], value, k[1], from]); else missing.push(k[0]);
+  });
+  Object.keys(real).forEach(function (k) {
+    if (!SYSCFG.some(function (x) { return x[0] === k; }) && readable(real[k])) rows.push([k, readable(real[k]), '', 'SysCfg']);
+  });
+  Object.keys(map.t).sort().forEach(function (k) {
+    if (!used[k] && /calib|syscfg|serial-num/.test(k) && extra.length < 30) extra.push([k, map.t[k]]);
+  });
+  return { rows: rows, extra: extra, missing: missing.concat(DIAGS_ONLY.filter(function (k) { return !readable(real[k]); })) };
+}
+function syscfgText(a) {
+  var c = syscfg(a.dir, a.ecid), o = ['SYSCFG', a.name + ' (' + a.type + ')', ''];
+  c.rows.forEach(function (x) { o.push(x[0] + ': ' + pad(x[1], 26) + '  ' + x[2]); });
+  if (!c.rows.length) o.push('Nothing returned. Unlock the iPod, tap Trust, and run this again.');
+  if (c.extra.length) o.push('', 'Other factory data in the device tree:');
+  c.extra.forEach(function (x) { o.push('  ' + x[0] + ': ' + x[1]); });
+  if (c.missing.length) o.push('', 'Not shared by iOS: ' + c.missing.join(' '));
+  o.push('', 'Read through iOS, not from Apple\'s diags, so calibration data is mostly missing.', 'These are full serial numbers. Keep them private.');
+  return o.join('\n');
 }
 var GROUPS = [
   ['Battery', /battery|charg|power|external/i],
@@ -237,7 +336,7 @@ function build(a) {
   var flash = [];
   (function walk(o) {
     Object.keys(o || {}).forEach(function (k) {
-      if (o[k] && typeof o[k] === 'object') walk(o[k]);
+      if (o[k] && typeof o[k] === 'object') { if (!('b64' in o[k])) walk(o[k]); }
       else if (o[k] !== null && k !== 'Status') flash.push(['Flash: ' + label(k), tidy(k, o[k], a.showIds)]);
     });
   })(nand);
@@ -304,7 +403,12 @@ function build(a) {
     if (typeof x !== 'object' || !x) return [String(x), ''];
     return [String(x.displayName || x.itunesName || x.name || x.bundleIdentifier || 'Unknown'), String(x.displayVersion || x.bundleVersion || x.version || '')];
   }).sort(function (p, q) { return p[0].toLowerCase() < q[0].toLowerCase() ? -1 : 1; }) });
-  if (!Object.keys(cfg).length) check('CHECK', 'Apple Configurator', 'It returned nothing. Unlock the iPod, tap Trust, and run this again.');
+  var sc = syscfg(dir, a.ecid);
+  if (sc.rows.length) sections.push({ title: 'SysCfg (factory values)', rows: sc.rows.map(function (x) {
+    var hide = !a.showIds && /^(SrNm|MLB#|WMac|BMac|EMac|Batt|LCM#|MtSN|FCMS|BCMS|NvSn|NSrN)$/.test(x[0]);
+    return [x[0] + (x[2] ? '  ' + x[2] : ''), hide ? '****' + (x[1].length > 8 ? x[1].slice(-4) : '') : x[1]];
+  }).concat(sc.missing.length ? [['Not shared by iOS', sc.missing.join(', ')]] : []) });
+  if (a.cfgutil && !Object.keys(cfg).length) check('CHECK', 'Apple Configurator', 'It returned nothing. Unlock the iPod, tap Trust, and run this again.');
   var order = { PROBLEM: 0, CHECK: 1, GOOD: 2, 'NO DATA': 3 };
   checks.sort(function (p, q) { return order[p.state] - order[q.state]; });
   return { checks: checks, sections: sections.filter(function (s) { return s.rows.length; }) };
@@ -341,7 +445,7 @@ function html(a, r) {
     '*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 -apple-system,system-ui,sans-serif}main{max-width:820px;margin:0 auto;padding:40px 20px 64px}' +
     'h1{font-size:30px;line-height:1.2;margin:0}h2{font-size:18px;margin:0}p{margin:4px 0 0;color:var(--dim)}.sum{font-size:20px;color:var(--ink);margin:20px 0 12px;font-weight:600}' +
     'section,details{background:var(--card);border:1px solid var(--line);border-radius:12px;margin:12px 0;padding:16px 20px}summary{cursor:pointer;font-size:18px;font-weight:600}' +
-    'table{width:100%;border-collapse:collapse;margin-top:8px}td{padding:8px 0;border-top:1px solid var(--line);vertical-align:top;overflow-wrap:anywhere}tr:first-child td{border-top:0}td:first-child{width:42%;padding-right:16px;color:var(--dim)}' +
+    'table{width:100%;border-collapse:collapse;margin-top:8px}td{padding:8px 0;border-top:1px solid var(--line);vertical-align:top;word-break:break-word;overflow-wrap:anywhere}tr:first-child td{border-top:0}td:first-child{width:42%;padding-right:16px;color:var(--dim)}' +
     '.checks td:first-child{width:96px;font-weight:700;font-size:13px;line-height:24px}.checks td:nth-child(2){width:180px;font-weight:600;padding-right:16px}.GOOD{color:var(--good)!important}.CHECK{color:var(--check)!important}.PROBLEM{color:var(--bad)!important}' +
     '.bar{height:10px;border-radius:5px;background:var(--line);margin:14px 0 6px;overflow:hidden}.bar i{display:block;height:100%;background:var(--bar)}label{display:block;padding:6px 0}' +
     '@media(max-width:560px){.checks td{display:block;width:auto!important;padding:2px 0;border:0}.checks tr{display:block;padding:8px 0;border-top:1px solid var(--line)}}@media print{body{background:#fff}section,details{break-inside:avoid}}';
@@ -354,7 +458,7 @@ function html(a, r) {
       return '<details' + openIt + '><summary>' + e(s.title) + '</summary>' + (s.bar ? '<div class="bar"><i style="width:' + s.bar.pct + '%"></i></div><p>' + e(s.bar.text) + '</p>' : '') + table(s.rows) + '</details>';
     }).join('') +
     '<section><h2>Check by hand</h2><p>USB can\'t test these.</p>' + HAND.map(function (h) { return '<label><input type="checkbox"> ' + e(h) + '</label>'; }).join('') + '</section>' +
-    '<p>' + (a.showIds ? 'This report shows full serial numbers and IDs. Be careful where you share it.' : 'Serial numbers and IDs are hidden here. The raw folder has the full ones, so share this report, not that folder.') + '</p></main></body></html>';
+    '<p>' + (a.showIds ? 'This report shows full serial numbers and IDs. Be careful where you share it.' : 'Serial numbers and IDs are hidden here. The raw folder and syscfg.txt have the full ones, so share only this report.') + '</p></main></body></html>';
 }
 function run(v) {
   if (v[0] === 'list') {
@@ -364,7 +468,8 @@ function run(v) {
       return [id, d.deviceType || '?', d.UDID || '-', d.name || '(no name)'].map(function (s) { return String(s).replace(/[\t\n]/g, ' '); }).join('\t');
     }).join('\n');
   }
-  var a = { dir: v[1], list: v[2], ecid: v[3], name: v[4], type: v[5], date: v[6], showIds: v[7] === '1', seconds: Number(v[8]), tools: v[9] === '1', crash: v[10] };
+  var a = { dir: v[1], list: v[2], ecid: v[3], name: v[4], type: v[5], date: v[6], showIds: v[7] === '1', seconds: Number(v[8]), tools: v[9] === '1', crash: v[10], cfgutil: v[11] === '1' };
+  if (v[0] === 'syscfg') return syscfgText(a);
   var r = build(a);
   return (v[0] === 'html' ? html(a, r) : text(a, r)).replace(/[\w.+-]+(@|%40|%2540|\\+u0040|&#64;)[\w-]+(\.[\w-]+)+/gi, '[email hidden]');
 }
@@ -374,10 +479,23 @@ js() { osascript -l JavaScript "$TMP/report.js" "$@"; }
 
 # ---------- find the iPod ----------
 step "Looking for the iPod (unlock it, and tap Trust if it asks)"
+# Prints ECID, model, UDID and name for each device, like the cfgutil list.
+list_with_tools() {
+  local u
+  for u in $(idevice_id -l 2>/dev/null | sort -u); do
+    printf '%s\t%s\t%s\t%s\n' "$(peek "$u" UniqueChipID)" "$(peek "$u" ProductType)" "$u" "$(peek "$u" DeviceName)"
+  done
+}
+peek() { ideviceinfo -s -u "$1" -k "$2" 2>/dev/null | head -1 | tr '\t' ' '; }
+
 LINES=""
+: >"$TMP/list.err"
 for try in 1 2 3; do
-  limited 30 "$TMP/list.json" "$TMP/list.err" "$CFGUTIL" --format JSON list
-  LINES=$(js list "$TMP/list.json")
+  if [ -n "$CFGUTIL" ]; then
+    limited 30 "$TMP/list.json" "$TMP/list.err" "$CFGUTIL" --format JSON list
+    LINES=$(js list "$TMP/list.json")
+  fi
+  [ -z "$LINES" ] && [ "$TOOLS" -eq 1 ] && LINES=$(list_with_tools)
   [ -n "$LINES" ] && break
   [ "$try" -lt 3 ] && sleep 3
 done
@@ -414,14 +532,30 @@ pull() {
 }
 
 # ---------- collect ----------
-step "Reading device info from Apple Configurator"
-pull 90 configurator.json "$CFGUTIL" --format JSON -e "$ECID" get all
+HAVE_CFG=0
+if [ -n "$CFGUTIL" ]; then
+  HAVE_CFG=1
+  step "Reading device info from Apple Configurator"
+  pull 90 configurator.json "$CFGUTIL" --format JSON -e "$ECID" get all
+fi
 
-TOOLS=0
 CRASH=skipped
 : >"$TMP/crash-list"
-if [ "$UDID" != "-" ] && command -v ideviceinfo >/dev/null 2>&1; then
-  TOOLS=1
+[ "$UDID" != "-" ] || TOOLS=0
+if [ "$TOOLS" -eq 1 ]; then
+  # The Mac and the iPod have to trust each other first.
+  tries=0
+  until idevicepair -u "$UDID" validate >/dev/null 2>&1; do
+    [ "$tries" -eq 0 ] && step "Unlock the iPod and tap Trust"
+    [ "$tries" -lt 20 ] || { step "Still not trusted, so some details will be missing"; break; }
+    idevicepair -u "$UDID" pair >/dev/null 2>&1
+    tries=$((tries + 1)); sleep 3
+  done
+
+  step "Reading syscfg values"
+  pull 60 device-tree.plist      idevicediagnostics -u "$UDID" ioreg IODeviceTree
+  pull 90 io-registry.plist      idevicediagnostics -u "$UDID" ioreg IOService
+  pull 20 gestalt.plist          idevicediagnostics -u "$UDID" mobilegestalt SysCfgDict SerialNumber MLBSerialNumber ModelNumber RegionInfo RegulatoryModelNumber ConfigNumber WifiAddress BluetoothAddress EthernetMacAddress BatterySerialNumber RawPanelSerialNumber DeviceColor DeviceEnclosureColor DeviceCoverGlassColor SoftwareBehavior
   step "Reading hardware, storage and battery details"
   pull 20 device.plist           ideviceinfo -u "$UDID" -x
   pull 20 battery-level.plist    ideviceinfo -u "$UDID" -x -q com.apple.mobile.battery
@@ -430,6 +564,8 @@ if [ "$UDID" != "-" ] && command -v ideviceinfo >/dev/null 2>&1; then
   pull 20 battery-gasgauge.plist idevicediagnostics -u "$UDID" diagnostics GasGauge
   pull 20 nand.plist             idevicediagnostics -u "$UDID" diagnostics NAND
 
+fi
+if [ "$TOOLS" -eq 1 ] && [ "$SYSCFG_ONLY" -eq 0 ]; then
   step "Copying crash logs (the originals stay on the iPod)"
   mkdir -p "$OUT/crash-logs"
   CRASH=ok
@@ -437,9 +573,13 @@ if [ "$UDID" != "-" ] && command -v ideviceinfo >/dev/null 2>&1; then
   find "$OUT/crash-logs" -type f >"$TMP/crash-list"
 fi
 
-if [ "$LOG_SECONDS" -gt 0 ]; then
+if [ "$LOG_SECONDS" -gt 0 ] && [ "$SYSCFG_ONLY" -eq 0 ]; then
   step "Recording the live log for $LOG_SECONDS seconds (use the iPod now to trigger any problem)"
-  limited "$LOG_SECONDS" "$RAW/syslog.txt" "$TMP/syslog.err" "$CFGUTIL" -e "$ECID" syslog
+  if [ -n "$CFGUTIL" ]; then
+    limited "$LOG_SECONDS" "$RAW/syslog.txt" "$TMP/syslog.err" "$CFGUTIL" -e "$ECID" syslog
+  else
+    limited "$LOG_SECONDS" "$RAW/syslog.txt" "$TMP/syslog.err" idevicesyslog -u "$UDID"
+  fi
 fi
 
 # ---------- hide email addresses in every saved file ----------
@@ -452,13 +592,21 @@ done
 
 # ---------- write the report ----------
 step "Writing the report"
-make_report() { js "$1" "$OUT" "$TMP/crash-list" "$ECID" "$NAME" "$TYPE" "$(date '+%B %e, %Y at %H:%M')" "$SHOW_IDS" "$LOG_SECONDS" "$TOOLS" "$CRASH"; }
+make_report() { js "$1" "$OUT" "$TMP/crash-list" "$ECID" "$NAME" "$TYPE" "$(date '+%B %e, %Y at %H:%M')" "$SHOW_IDS" "$LOG_SECONDS" "$TOOLS" "$CRASH" "$HAVE_CFG"; }
+make_report syscfg >"$OUT/syscfg.txt"
+if [ "$SYSCFG_ONLY" -eq 1 ]; then
+  printf '\n'; cat "$OUT/syscfg.txt"
+  printf '\nSaved in: %s\n' "$OUT"
+  exit 0
+fi
 make_report text >"$OUT/report.txt"
 make_report html >"$OUT/report.html"
 [ -s "$OUT/report.html" ] || die "couldn't build the report. The raw data is in $RAW"
 
 printf '\n'
 sed -n '1,/^BATTERY$/p' "$OUT/report.txt" | sed '$d'
+cat "$OUT/syscfg.txt"
+printf '\n'
 [ "$TOOLS" -eq 1 ] || printf 'For battery health and crashes, run: brew install libimobiledevice\n'
 [ "$OPEN_IT" -eq 1 ] && open "$OUT/report.html"
 printf '\nSaved in: %s\n' "$OUT"
