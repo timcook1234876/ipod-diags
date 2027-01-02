@@ -3,7 +3,8 @@
 #
 #   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/timcook1234876/ipod-diags/main/setup.sh)"
 #
-# Installs only what's missing: Homebrew, libimobiledevice and Apple
+# Installs only what's missing. On macOS Catalina that's MacPorts and
+# libimobiledevice. On newer versions it's Homebrew, libimobiledevice and Apple
 # Configurator. Then it downloads ipod-diags.sh to ~/ipod-diags, waits for the
 # iPod, runs it and opens the report. Safe to run again: finished steps are
 # skipped.
@@ -18,10 +19,24 @@ DIR="$HOME/ipod-diags"
 APP_ID=1037126344
 APP_WAIT=1800     # seconds to wait for a manual App Store install
 IPOD_WAIT=600     # seconds to wait for the iPod
+MACPORTS_URL="https://github.com/macports/macports-base/releases/download/v2.12.7/MacPorts-2.12.7-10.15-Catalina.pkg"
+MACPORTS_SHA="f3c881950d46e59db235117942cf74df6949e0b0b0a6cc938dcf2fba2a55cf72"
+PATH="$PATH:/opt/local/bin"
 
 step() { printf '\n==> %s\n' "$1"; }
 note() { printf '    %s\n' "$1"; }
 die()  { printf '\nStopped: %s\n' "$1" >&2; exit 1; }
+
+has_tools() { command -v idevicediagnostics >/dev/null 2>&1; }
+
+# mac_at_least MAJOR MINOR
+mac_at_least() {
+  local v major minor
+  v=$(sw_vers -productVersion)
+  major=$(printf '%s' "$v" | cut -d. -f1)
+  minor=$(printf '%s.0' "$v" | cut -d. -f2)
+  [ "$major" -gt "$1" ] || { [ "$major" -eq "$1" ] && [ "$minor" -ge "$2" ]; }
+}
 
 find_brew() {
   local b
@@ -41,11 +56,38 @@ find_cfgutil() {
   return 1
 }
 
-# Everything is inside main so a half-finished download can't run.
-main() {
-  [ "$(uname)" = "Darwin" ] || die "this only works on a Mac."
-  [ "$(id -u)" -ne 0 ] || die "run this without sudo. It asks for your password if it needs it."
+ipod_connected() {
+  local cfg u
+  if cfg=$(find_cfgutil) && "$cfg" --format JSON list 2>/dev/null | grep -q 'iPod5,1'; then return 0; fi
+  for u in $(idevice_id -l 2>/dev/null); do
+    [ "$(ideviceinfo -s -u "$u" -k ProductType 2>/dev/null)" = "iPod5,1" ] && return 0
+  done
+  return 1
+}
 
+# Homebrew and the current Apple Configurator don't run on Catalina. MacPorts
+# does, and libimobiledevice can read everything without Configurator.
+install_catalina() {
+  local port=/opt/local/bin/port pkg
+  if has_tools; then step "libimobiledevice is already installed"; return; fi
+  if [ ! -x "$port" ]; then
+    step "Installing MacPorts for Catalina (it asks for your Mac password)"
+    pkg=$(mktemp -d "$HOME/.macports-setup.XXXXXX") || die "couldn't make a temporary folder."
+    curl -fL "$MACPORTS_URL" -o "$pkg/MacPorts.pkg" || { rm -rf "$pkg"; die "couldn't download MacPorts."; }
+    if [ "$(shasum -a 256 "$pkg/MacPorts.pkg" | cut -d' ' -f1)" != "$MACPORTS_SHA" ]; then
+      rm -rf "$pkg"; die "the MacPorts download didn't match its checksum, so it wasn't installed."
+    fi
+    sudo installer -pkg "$pkg/MacPorts.pkg" -target / || { rm -rf "$pkg"; die "MacPorts didn't install."; }
+    rm -rf "$pkg"
+  fi
+  step "Installing libimobiledevice (this can take a few minutes)"
+  sudo "$port" -N -b install libimobiledevice \
+    || die "libimobiledevice didn't install. Run this, finish the window it opens, then run setup again:  xcode-select --install"
+  hash -r
+  has_tools || die "libimobiledevice installed, but its tools weren't found in /opt/local/bin."
+}
+
+install_modern() {
   # ---------- Homebrew ----------
   local brew="" cfg="" waited=0
   if brew=$(find_brew); then
@@ -76,6 +118,8 @@ main() {
   # ---------- Apple Configurator ----------
   if cfg=$(find_cfgutil); then
     step "Apple Configurator is already installed"
+  elif has_tools && ! mac_at_least 15 7; then
+    step "Skipping Apple Configurator (it needs macOS 15.7, and this works without it)"
   else
     step "Installing Apple Configurator from the App Store"
     if [ -n "$brew" ]; then
@@ -95,6 +139,15 @@ main() {
     note "Opening it once. Accept the license if it asks."
     open -a "Apple Configurator" || true
   fi
+
+}
+
+# main runs last, so a half-finished download can't do anything.
+main() {
+  [ "$(uname)" = "Darwin" ] || die "this only works on a Mac."
+  [ "$(id -u)" -ne 0 ] || die "run this without sudo. It asks for your password if it needs it."
+  mac_at_least 10 15 || die "this needs macOS Catalina (10.15) or later."
+  if mac_at_least 11 0; then install_modern; else install_catalina; fi
 
   # ---------- the diagnostics script ----------
   step "Downloading ipod-diags.sh to $DIR"
@@ -116,7 +169,7 @@ main() {
   if [ "$any" -eq 0 ]; then
     step "Plug in the iPod, unlock it, and tap Trust if it asks"
     local end=$((SECONDS + IPOD_WAIT))
-    until "$cfg" --format JSON list 2>/dev/null | grep -q 'iPod5,1'; do
+    until ipod_connected; do
       [ "$SECONDS" -lt "$end" ] || die "no 5th gen iPod touch showed up. Plug it in, then run: bash ~/ipod-diags/ipod-diags.sh"
       sleep 3
     done
