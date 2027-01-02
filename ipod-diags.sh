@@ -182,13 +182,16 @@ function bytes(b64) {
 function readable(v) {
   if (v === null || v === undefined || typeof v === 'boolean') return '';
   if (typeof v !== 'object') return String(v).trim();
-  if (!('b64' in v)) return '';
-  var b = bytes(v.b64), end = b.length;
+  return 'b64' in v ? fromBytes(bytes(v.b64)) : '';
+}
+function hex(b) { return b.map(function (c) { return (c < 16 ? '0' : '') + c.toString(16); }).join(' '); }
+function fromBytes(b, full) {
+  var end = b.length;
   while (end && !b[end - 1]) end--;
   if (!end) return '';
   var head = b.slice(0, end);
-  if (end > 2 && head.every(function (c) { return c > 31 && c < 127; })) return String.fromCharCode.apply(null, head.slice(0, 200));
-  return b.slice(0, 32).map(function (c) { return (c < 16 ? '0' : '') + c.toString(16); }).join(' ') + (b.length > 32 ? ' ... (' + b.length + ' bytes)' : '');
+  if (end > 2 && head.every(function (c) { return c > 31 && c < 127; })) return String.fromCharCode.apply(null, head.slice(0, 2000));
+  return full || b.length <= 32 ? hex(b) : hex(b.slice(0, 32)) + ' ... (' + b.length + ' bytes)';
 }
 function index(o, map) {
   for (var k in o) {
@@ -223,42 +226,89 @@ var SYSCFG = [
   ['BTTx', 'Bluetooth send calibration', 't:bluetooth-tx-calibration'],
   ['BTRx', 'Bluetooth receive calibration', 't:bluetooth-rx-calibration']
 ];
-var DIAGS_ONLY = ['ASCl', 'ARot', 'GSCl', 'GRot', 'GLCl', 'SpCl'];
-function syscfg(dir, ecid) {
-  var raw = dir + '/raw/', map = {}, rows = [], missing = [], extra = [], used = {};
-  var gestalt = plist(readFile(raw + 'gestalt.plist'));
+// Names for keys that only appear when iOS shares its whole syscfg copy.
+var NAMES = {
+  MLBN: 'Logic board serial', NvSn: 'Chip serial', NSrN: 'Touch ID serial', FCMB: 'Front camera board', BCMB: 'Back camera board',
+  CGSp: 'Cover glass type', MdlC: 'Wi-Fi module setup', FwId: 'Firmware ID', HwId: 'Hardware ID', HwVr: 'Hardware version', SwVr: 'Original software version',
+  AICl: 'Accelerometer interrupt calibration', ARot: 'Accelerometer rotation calibration', ASCl: 'Accelerometer sensitivity calibration', LTAO: 'Accelerometer cold offset',
+  GICl: 'Gyro interrupt calibration', GRot: 'Gyro rotation calibration', GSCl: 'Gyro sensitivity calibration', GSCi: 'Gyro sensitivity (inverse)', GTCl: 'Gyro trim calibration', GYTT: 'Gyro temperature calibration',
+  CSCM: 'Compass calibration', CDCC: 'Compass range calibration', CVCC: 'Compass USB power calibration', GLCl: 'Screen gamma calibration', BLCl: 'Backlight calibration', DBCl: 'Screen backlight calibration', DTCl: 'Screen temperature calibration',
+  BCAR: 'Back camera focus calibration', STRB: 'Camera flash calibration', LSCI: 'Light sensor calibration', PxCl: 'Proximity calibration', SpCl: 'Speaker calibration', VBCA: 'Speaker setup', VBST: 'Speaker setup', VPBR: 'Speaker setup',
+  CBAT: 'Charger limit calibration', FG2G: 'Wi-Fi 2.4 GHz calibration', W24R: 'Wi-Fi 2.4 GHz receive calibration', WRxT: 'Wi-Fi temperature calibration', BCAL: 'Bluetooth calibration', PRTT: 'Pressure calibration', SPPO: 'Pressure offset calibration'
+};
+SYSCFG.forEach(function (k) { NAMES[k[0]] = k[1]; });
+function findData(o, names) {
+  for (var k in o) {
+    var v = o[k];
+    if (!v || typeof v !== 'object') continue;
+    if ('b64' in v) { if (names.indexOf(k) >= 0) return v; }
+    else { var r = findData(v, names); if (r) return r; }
+  }
+  return null;
+}
+// SysCfg layout: a 24-byte header, then 20-byte entries. Each has a 4-byte key and
+// 16 bytes of data, or the marker CNTB with the key, size and position of longer data.
+function parseSyscfg(v) {
+  if (!v) return {};
+  var b = bytes(v.b64), out = {};
+  function num(i) { return (b[i] | b[i + 1] << 8 | b[i + 2] << 16 | b[i + 3] << 24) >>> 0; }
+  function tag(i) { return String.fromCharCode(b[i + 3], b[i + 2], b[i + 1], b[i]); }
+  if (b.length < 24 || tag(0) !== 'SCfg') return {};
+  for (var n = 0, i = 24; n < num(20) && i + 20 <= b.length; n++, i += 20) {
+    var key = tag(i), data = b.slice(i + 4, i + 20);
+    if (key === 'CNTB') { key = tag(i + 4); data = b.slice(num(i + 12), num(i + 12) + num(i + 8)); }
+    if (/^[ -~]{4}$/.test(key) && !(key in out)) out[key] = data;
+  }
+  return out;
+}
+function syscfg(dir, ecid, full) {
+  var raw = dir + '/raw/', map = {}, rows = [], missing = [], extra = [], used = {}, have = {}, real = {};
+  var gestalt = plist(readFile(raw + 'gestalt.plist')), tree = plist(readFile(raw + 'device-tree.plist')), reg = plist(readFile(raw + 'io-registry.plist'));
   map.i = index(cfgOutput(readFile(raw + 'configurator.json'))[ecid] || {}, index(plist(readFile(raw + 'device.plist')), {}));
   map.g = index(gestalt, {});
   map.b = index(plist(readFile(raw + 'battery-ioreg.plist')), {});
-  map.t = index(plist(readFile(raw + 'device-tree.plist')), {});
-  map.s = index(plist(readFile(raw + 'io-registry.plist')), {});
-  // If iOS hands over the real thing, use it first.
-  var real = (gestalt.MobileGestalt || gestalt).SysCfgDict || {};
+  map.t = index(tree, {});
+  map.s = index(reg, {});
+  // The whole syscfg, if any of these has it.
+  [plist(readFile(raw + 'syscfg-entry.plist')), reg, tree, gestalt].forEach(function (src) {
+    if (!Object.keys(real).length) real = parseSyscfg(findData(src, ['AppleDiagnosticDataSysCfg', 'syscfg-v2-data', 'SysCfg']));
+  });
+  var whole = Object.keys(real).length, dict = (gestalt.MobileGestalt || gestalt).SysCfgDict || {};
   SYSCFG.forEach(function (k) {
-    var value = readable(real[k[0]]), from = 'SysCfg';
+    var mac = /Mac$/.test(k[0]), value = '', list = real[k[0]];
+    if (list && !mac) value = fromBytes(list, full);
+    if (!value) value = readable(dict[k[0]]);
     k[2].split('|').forEach(function (p) {
       var id = p.slice(2).toLowerCase();
-      if (!value && map[p.charAt(0)][id]) { value = map[p.charAt(0)][id]; from = p.slice(2); }
+      if (!value && map[p.charAt(0)][id]) value = map[p.charAt(0)][id];
       if (p.charAt(0) === 't') used[id] = 1;
     });
-    if (value) rows.push([k[0], value, k[1], from]); else missing.push(k[0]);
+    if (!value && mac && list) value = hex(list.slice(0, 6)).replace(/ /g, ':');
+    if (value) { have[k[0]] = 1; rows.push([k[0], value, k[1]]); } else if (!list) missing.push(k[0]);
   });
-  Object.keys(real).forEach(function (k) {
-    if (!SYSCFG.some(function (x) { return x[0] === k; }) && readable(real[k])) rows.push([k, readable(real[k]), '', 'SysCfg']);
+  [real, dict].forEach(function (src) {
+    Object.keys(src).forEach(function (k) {
+      if (have[k]) return;
+      have[k] = 1;
+      rows.push([k, (Array.isArray(src[k]) ? fromBytes(src[k], full) : readable(src[k])) || '(empty)', NAMES[k] || '']);
+    });
   });
   Object.keys(map.t).sort().forEach(function (k) {
-    if (!used[k] && /calib|syscfg|serial-num/.test(k) && extra.length < 30) extra.push([k, map.t[k]]);
+    if (!used[k] && k !== 'syscfg-v2-data' && extra.length < 80 && /calib|syscfg|serial|module|panel|colou?r|housing|cover|config-n|region|regulat|mac-addr|unique|die-id|chip-id|board-id|vendor|manufact|software-b|version/.test(k)) extra.push([k, map.t[k]]);
   });
-  return { rows: rows, extra: extra, missing: missing.concat(DIAGS_ONLY.filter(function (k) { return !readable(real[k]); })) };
+  return { rows: rows, extra: extra, missing: missing, whole: whole };
 }
-function syscfgText(a) {
-  var c = syscfg(a.dir, a.ecid), o = ['SYSCFG', a.name + ' (' + a.type + ')', ''];
-  c.rows.forEach(function (x) { o.push(x[0] + ': ' + pad(x[1], 26) + '  ' + x[2]); });
-  if (!c.rows.length) o.push('Nothing returned. Unlock the iPod, tap Trust, and run this again.');
-  if (c.extra.length) o.push('', 'Other factory data in the device tree:');
-  c.extra.forEach(function (x) { o.push('  ' + x[0] + ': ' + x[1]); });
-  if (c.missing.length) o.push('', 'Not shared by iOS: ' + c.missing.join(' '));
-  o.push('', 'Read through iOS, not from Apple\'s diags, so calibration data is mostly missing.', 'These are full serial numbers. Keep them private.');
+function syscfgText(a, full) {
+  var c = syscfg(a.dir, a.ecid, full), o = ['SYSCFG', a.name + ' (' + a.type + ')', ''];
+  if (!c.rows.length) return o.concat('Nothing returned. Unlock the iPod, tap Trust, and run this again.').join('\n');
+  o.push(c.whole ? 'iOS shared its whole syscfg: ' + c.whole + ' keys.' : 'iOS didn\'t share its whole syscfg, so these are the values it reports one by one.', '');
+  c.rows.forEach(function (x) { o.push(x[0] + ': ' + pad(x[1], 26) + (x[2] ? '  ' + x[2] : '')); });
+  if (c.missing.length) o.push('', (c.whole ? 'Not in this syscfg: ' : 'Not shared by iOS: ') + c.missing.join(' ') + (c.whole ? '' : ', and most calibration data'));
+  if (c.extra.length) o.push('', 'More factory data, from the device tree:');
+  c.extra.forEach(function (x) { o.push('  ' + pad(x[0], 32) + '  ' + x[1]); });
+  o.push('');
+  if (!full) o.push('Long values are cut short here. syscfg.txt has them in full.');
+  o.push('These are full serial numbers. Keep them private.');
   return o.join('\n');
 }
 var GROUPS = [
@@ -405,9 +455,9 @@ function build(a) {
   }).sort(function (p, q) { return p[0].toLowerCase() < q[0].toLowerCase() ? -1 : 1; }) });
   var sc = syscfg(dir, a.ecid);
   if (sc.rows.length) sections.push({ title: 'SysCfg (factory values)', rows: sc.rows.map(function (x) {
-    var hide = !a.showIds && /^(SrNm|MLB#|WMac|BMac|EMac|Batt|LCM#|MtSN|FCMS|BCMS|NvSn|NSrN)$/.test(x[0]);
+    var hide = !a.showIds && x[1] !== '(empty)' && !/^(Mod#|Regn|RMd#|CFG#|DClr|CLHS|CLCG|CGSp|SwBh|HwVr|SwVr|HwId|FwId)$/.test(x[0]) && !/calibration|setup/.test(x[2]);
     return [x[0] + (x[2] ? '  ' + x[2] : ''), hide ? '****' + (x[1].length > 8 ? x[1].slice(-4) : '') : x[1]];
-  }).concat(sc.missing.length ? [['Not shared by iOS', sc.missing.join(', ')]] : []) });
+  }).concat(sc.missing.length ? [[sc.whole ? 'Not in this syscfg' : 'Not shared by iOS', sc.missing.join(', ')]] : []) });
   if (a.cfgutil && !Object.keys(cfg).length) check('CHECK', 'Apple Configurator', 'It returned nothing. Unlock the iPod, tap Trust, and run this again.');
   var order = { PROBLEM: 0, CHECK: 1, GOOD: 2, 'NO DATA': 3 };
   checks.sort(function (p, q) { return order[p.state] - order[q.state]; });
@@ -469,7 +519,7 @@ function run(v) {
     }).join('\n');
   }
   var a = { dir: v[1], list: v[2], ecid: v[3], name: v[4], type: v[5], date: v[6], showIds: v[7] === '1', seconds: Number(v[8]), tools: v[9] === '1', crash: v[10], cfgutil: v[11] === '1' };
-  if (v[0] === 'syscfg') return syscfgText(a);
+  if (/^syscfg/.test(v[0])) return syscfgText(a, v[0] === 'syscfg-full');
   var r = build(a);
   return (v[0] === 'html' ? html(a, r) : text(a, r)).replace(/[\w.+-]+(@|%40|%2540|\\+u0040|&#64;)[\w-]+(\.[\w-]+)+/gi, '[email hidden]');
 }
@@ -553,9 +603,10 @@ if [ "$TOOLS" -eq 1 ]; then
   done
 
   step "Reading syscfg values"
+  pull 20 syscfg-entry.plist     idevicediagnostics -u "$UDID" ioregentry AppleDiagnosticDataAccessReadOnly
   pull 60 device-tree.plist      idevicediagnostics -u "$UDID" ioreg IODeviceTree
   pull 90 io-registry.plist      idevicediagnostics -u "$UDID" ioreg IOService
-  pull 20 gestalt.plist          idevicediagnostics -u "$UDID" mobilegestalt SysCfgDict SerialNumber MLBSerialNumber ModelNumber RegionInfo RegulatoryModelNumber ConfigNumber WifiAddress BluetoothAddress EthernetMacAddress BatterySerialNumber RawPanelSerialNumber DeviceColor DeviceEnclosureColor DeviceCoverGlassColor SoftwareBehavior
+  pull 20 gestalt.plist          idevicediagnostics -u "$UDID" mobilegestalt SysCfg SysCfgDict SerialNumber MLBSerialNumber ModelNumber RegionInfo RegulatoryModelNumber ConfigNumber WifiAddress BluetoothAddress EthernetMacAddress BatterySerialNumber RawPanelSerialNumber DeviceColor DeviceEnclosureColor DeviceCoverGlassColor SoftwareBehavior
   step "Reading hardware, storage and battery details"
   pull 20 device.plist           ideviceinfo -u "$UDID" -x
   pull 20 battery-level.plist    ideviceinfo -u "$UDID" -x -q com.apple.mobile.battery
@@ -593,9 +644,10 @@ done
 # ---------- write the report ----------
 step "Writing the report"
 make_report() { js "$1" "$OUT" "$TMP/crash-list" "$ECID" "$NAME" "$TYPE" "$(date '+%B %e, %Y at %H:%M')" "$SHOW_IDS" "$LOG_SECONDS" "$TOOLS" "$CRASH" "$HAVE_CFG"; }
-make_report syscfg >"$OUT/syscfg.txt"
+make_report syscfg-full >"$OUT/syscfg.txt"
+make_report syscfg >"$TMP/syscfg-short.txt"
 if [ "$SYSCFG_ONLY" -eq 1 ]; then
-  printf '\n'; cat "$OUT/syscfg.txt"
+  printf '\n'; cat "$TMP/syscfg-short.txt"
   printf '\nSaved in: %s\n' "$OUT"
   exit 0
 fi
@@ -605,7 +657,7 @@ make_report html >"$OUT/report.html"
 
 printf '\n'
 sed -n '1,/^BATTERY$/p' "$OUT/report.txt" | sed '$d'
-cat "$OUT/syscfg.txt"
+cat "$TMP/syscfg-short.txt"
 printf '\n'
 [ "$TOOLS" -eq 1 ] || printf 'For battery health and crashes, run: brew install libimobiledevice\n'
 [ "$OPEN_IT" -eq 1 ] && open "$OUT/report.html"
