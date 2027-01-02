@@ -1,86 +1,48 @@
 # iPod touch 5 Diagnostics
 
-Checks the health of a 5th generation iPod touch over USB from a Mac, and makes an easy-to-read report. It only reads. It doesn't erase, restore, update or change settings on the iPod.
+Checks an iPod touch (5th gen) over USB from a Mac and opens an easy-to-read report. Read-only: it never changes the iPod.
 
-## Quick start
+Needs macOS Catalina or later.
 
-Paste this into Terminal:
+## Set up and run
+
+Plug in and unlock the iPod, then paste this into Terminal:
 
 ```
 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/timcook1234876/ipod-diags/main/setup.sh)"
 ```
 
-It installs what's missing (Homebrew, libimobiledevice and Apple Configurator), downloads the script to `~/ipod-diags`, waits for the iPod, runs the checks and opens the report. You can run it again safely.
+Enter your Mac password if asked, and tap **Trust** on the iPod.
 
-It may ask for your Mac password, and the App Store may ask you to sign in or click **Get**. Keep the iPod unlocked and tap **Trust** if it asks.
-
-After the first time, you can just run:
+## Run it again
 
 ```
 bash ~/ipod-diags/ipod-diags.sh
 ```
 
-## What you need
-
-- A Mac (the current Apple Configurator needs macOS 15.7 or later)
-- A Lightning cable that carries data, not a charge-only one
-
-## What it checks
-
-| Section | What you get |
+| Add | To |
 |---|---|
-| Summary | Each check marked GOOD, CHECK, PROBLEM or NO DATA, worst first |
-| Battery | Capacity left, charge cycles, temperature, voltage, charging state |
-| Storage | Space used and free, what's using it, flash details |
-| Crashes | Kernel panics and their cause, unexpected restarts, low memory, which apps crash most |
-| Live log | Error counts, which parts of iOS log them, most common errors |
-| Device | Model, iOS version, activation, network, security and management |
-| Apps | Every installed app and its version |
+| `-c` | Show only the SysCfg values |
+| `-s 60` | Record the live log for 60 seconds |
+| `-i` | Show full serial numbers in the report |
+| `-h` | See all options |
 
-What shows up depends on what the iPod shares. Missing items are left out or marked NO DATA.
+## What you get
 
-## Options
+A folder on your Desktop with:
 
-| Option | What it does |
-|---|---|
-| `-s 60` | Record the live log for 60 seconds (default 20, `0` skips it) |
-| `-o ~/Documents` | Save the report folder somewhere else |
-| `-a` | Allow other iPhone, iPad and iPod models |
-| `-i` | Show full serial numbers and IDs in the report |
-| `-n` | Don't open the report at the end |
-| `-h` | Show help |
+- `report.html`: battery, storage, crashes, errors and device info
+- `syscfg.txt`: serial numbers, model, region and other factory values
+- `raw` and `crash-logs`: everything the iPod returned
 
-To use options with the quick start command, add them after `--`, like this: `... setup.sh)" -- -s 60`
-
-## What gets saved
-
-Each run makes an `iPod-diags-<date>` folder on your Desktop:
-
-| File | Contents |
-|---|---|
-| `report.html` | The readable report. Start here. |
-| `report.txt` | The same report as plain text |
-| `raw/` | Everything the iPod returned |
-| `crash-logs/` | Copies of the crash logs |
+SysCfg is read through iOS, not Apple's diags, so most calibration data is missing.
 
 ## Privacy
 
-- Nothing is uploaded. Everything stays on your Mac.
-- Email addresses are removed from every saved file.
-- Serial numbers and IDs are hidden in the reports unless you use `-i`.
-- The `raw` and `crash-logs` folders still hold full IDs and can hold other personal details. Share the report, not those folders.
-- The report shows the iPod's name and its installed apps.
+Nothing is uploaded, and email addresses are removed. Share only the report files, because the rest shows full serial numbers.
 
-## If it doesn't work
+## Not working?
 
-- **No device found:** unlock the iPod, try another cable or port, and approve the accessory prompt on the Mac.
-- **Lots of NO DATA:** unlock the iPod, tap **Trust**, and run it again. `raw/errors.txt` shows what failed.
-- **Not a 5th gen iPod touch:** the script looks for model `iPod5,1`. Use `-a` for anything else.
-- **More than one matching device:** leave only one plugged in.
+Unlock the iPod, tap **Trust**, try another cable, and run it again.
 
-## Good to know
-
-- Most checks need the iPod to start up normally.
-- Touch, screen, buttons, sound and cameras can't be tested over USB. The report has a checklist for those.
-- This doesn't open Apple's internal diagnostics screen.
-- The scripts were tested with simulated devices, not yet with a real iPod.
+Tested with simulated devices only, not yet on a real iPod or Catalina Mac.
